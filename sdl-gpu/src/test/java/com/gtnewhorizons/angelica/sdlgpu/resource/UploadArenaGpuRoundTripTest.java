@@ -79,7 +79,7 @@ class UploadArenaGpuRoundTripTest {
     /** Uploads pattern for UploadArenaGpuRoundTripTest. */
     private static void uploadPattern(long dst, int size, int seed) {
         final ByteBuffer data = pattern(size, seed);
-        assertTrue(resourceManager.arenaUpload(data, dst, 0, false));
+        assertTrue(resourceManager.arenaUpload(data, dst, 0));
         MemoryUtil.memFree(data);
     }
 
@@ -171,7 +171,7 @@ class UploadArenaGpuRoundTripTest {
             }
             for (int i = 0; i < 6; i++) {
                 junk.position(0).limit(junkSize);
-                assertTrue(resourceManager.arenaUpload(junk, junkDst, 0, false));
+                assertTrue(resourceManager.arenaUpload(junk, junkDst, 0));
             }
             endFrame();
         }
@@ -243,7 +243,7 @@ class UploadArenaGpuRoundTripTest {
         assertPattern(readback, size, 11, "mid-frame readback of A");
 
         final long b = createVertexBuffer(size);
-        assertTrue(resourceManager.arenaUpload(readback, b, 0, false));
+        assertTrue(resourceManager.arenaUpload(readback, b, 0));
         MemoryUtil.memFree(readback);
         endFrame();
 

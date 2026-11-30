@@ -175,7 +175,10 @@ public class SDLGPURenderBackend extends RenderBackend {
     private final ReadbackShadows readbackShadows = new ReadbackShadows(device, resourceManager, fenceTracker);
     private final PersistentBufferSync persistentSync = new PersistentBufferSync(frameManager, resourceManager,
         new PersistentBufferSync.UploadSink() {
-            @Override public void enqueue(TransferThread.DeferredUpload upload) { enqueueUpload(upload); }
+            @Override public void enqueue(TransferThread.DeferredUpload upload) {
+                noteTransferUse(s(), ((TransferThread.StagingReadUpload) upload).dstGpuBuffer);
+                enqueueUpload(upload);
+            }
             @Override public long nextSeq() { return TransferThread.nextSeq(); }
         });
     private final PipelineApplier pipelineApplier = new PipelineApplier(frameManager, resourceManager, shaderManager, pipelineStore, fboClearTracker, persistentSync, samplerBinder, storageTextureBinder, storageBufferBinder, movedSamplerCopies);
@@ -281,7 +284,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         return device.getClaimedWindow() != 0L;
     }
 
-    /** Initializes the SDL backend and connects resource lifecycle callbacks. */
     @Override public void init() {
         final boolean lwjglDebugFlag = GLStateManager.getInitConfig() != null && GLStateManager.getInitConfig().isLwjglDebug();
         final boolean enableMarkers = lwjglDebugFlag || CaptureGate.enabledAtStartup();
@@ -493,7 +495,6 @@ public class SDLGPURenderBackend extends RenderBackend {
 
     @Override public void pumpDisplayMessages() { Pump.INSTANCE.pumpMessages(); }
 
-    /** Releases backend resources, including shared fullscreen shaders and sampler copies. */
     @Override public void shutdown() {
         if (shutdown) return;
         shutdown = true;
@@ -588,6 +589,7 @@ public class SDLGPURenderBackend extends RenderBackend {
     @Override public boolean supportsGeometryShaders() { return false; }
     @Override public boolean framebufferCompletenessIsMeaningful() { return false; }
     @Override public boolean isSDLGPU() { return true; }
+    @Override public boolean vertexIdIncludesBaseVertex() { return !device.isD3D12(); }
 
     @Override public int getMinGLSLVersion() {
         return 460;
@@ -598,6 +600,7 @@ public class SDLGPURenderBackend extends RenderBackend {
         final ContextState st = tlState.get();
         if (frameManager.isFrameActive()) {
             if (st != null) fboClearTracker.materializeAllPendingClears(st);
+            endFrameUploadFlush();
             frameManager.endFrame();
         }
         frameManager.releaseThreadState();
@@ -662,6 +665,7 @@ public class SDLGPURenderBackend extends RenderBackend {
             beginSplashFrame();
             return true;
         }
+        endFrameUploadFlush();
         frameManager.presentFrame();
         return true;
     }
@@ -686,12 +690,12 @@ public class SDLGPURenderBackend extends RenderBackend {
         SplashDispatcher.reset();
     }
 
-    /** Begins the frame and retires unused sampler copies once per frame. */
     @Override public void onFrameBegin() {
         if (shutdown) return;
         if (splashTeardownPending) finishSplash();
         if (GLStateManager.isSplashComplete()) applyPendingVSync();
         final boolean wasActive = frameManager.isFrameActive();
+        if (wasActive) flushAndSubmitMidFrame();
         frameManager.beginFrame();
         beginFrameInit();
         if (!wasActive) movedSamplerCopies.releaseUnused();
@@ -715,6 +719,7 @@ public class SDLGPURenderBackend extends RenderBackend {
         st.uniformBlocks[1].flushedThisFrame = false;
         st.fanIndexBufferOffset = 0;
         st.deferUploads = true;
+        st.clearBufferUses();
         st.frameHighestEnqueuedSeq = TransferThread.currentSeq();
         st.ringAdvancesThisFrame = 0;
         if (transferThread != null) {
@@ -731,6 +736,7 @@ public class SDLGPURenderBackend extends RenderBackend {
             transferThread.awaitSubmittedUpTo(st.frameHighestEnqueuedSeq);
         }
         frameManager.submitMidFrame();
+        st.clearBufferUses();
     }
 
     private void midFrameFenceFlush() {
@@ -833,8 +839,13 @@ public class SDLGPURenderBackend extends RenderBackend {
 
     private static final int INLINE_UPLOAD_MAX_BYTES = 64 * 1024;
 
-    private void enqueuePreCopied(ByteBuffer data, long dstHandle, long dstOffset, boolean cycle) {
-        if (data.remaining() <= INLINE_UPLOAD_MAX_BYTES && resourceManager.arenaUpload(data, dstHandle, dstOffset, cycle)) return;
+    private void enqueuePreCopied(ByteBuffer data, long dstHandle, long dstOffset) {
+        final ContextState st = s();
+        if (data.remaining() <= INLINE_UPLOAD_MAX_BYTES && !st.transferUses.contains(dstHandle) && resourceManager.arenaUpload(data, dstHandle, dstOffset)) {
+            st.arenaWrites.add(dstHandle);
+            return;
+        }
+        noteTransferUse(st, dstHandle);
         final long dataSize = data.remaining();
         final long xfer = resourceManager.acquireTransferBufferThreadSafe(dataSize);
         if (xfer == 0) return;
@@ -847,8 +858,27 @@ public class SDLGPURenderBackend extends RenderBackend {
         }
         SDL_UnmapGPUTransferBuffer(device.getDevice(), xfer);
         final long seq = TransferThread.nextSeq();
-        enqueueUpload(TransferThread.PreCopiedUpload.acquire(xfer, dataSize, dstHandle, dstOffset, seq, cycle));
+        enqueueUpload(TransferThread.PreCopiedUpload.acquire(xfer, dataSize, dstHandle, dstOffset, seq));
         wakeTransferThread();
+    }
+
+    private void noteTransferUse(ContextState st, long handle) {
+        if (st.arenaWrites.remove(handle)) resourceManager.flushUploadArena();
+        st.transferUses.add(handle);
+    }
+
+    private void drainMappedWrites(ContextState cs, int glId) {
+        if (!resourceManager.hasDirtyPersistentRegions() || resourceManager.getPersistentMapping(glId) == null) return;
+        if (cs.deferUploads) drainDeferredPersistentRegions(cs);
+        else persistentSync.uploadDirtyPersistentRegion();
+    }
+
+    private void writeStore(ContextState cs, ByteBuffer data, long handle, long offset, boolean unordered) {
+        if (cs.deferUploads && (unordered || !cs.frameUses.contains(handle))) {
+            enqueuePreCopied(data, handle, offset);
+        } else if (frameManager.getCommandBuffer() != 0) {
+            resourceManager.uploadToBuffer(frameManager.ensureCopyPass(), data, handle, offset, false);
+        }
     }
 
 
@@ -1343,6 +1373,7 @@ public class SDLGPURenderBackend extends RenderBackend {
             }
             if (SystemProperties.FFP_TRACE) ffpTrace.trace(st, "elementsIndirect", mode, drawcount, type, (int) indirect, 0);
             SDL_DrawGPUIndexedPrimitivesIndirect(rp, indirectHandle, (int) indirect, drawcount);
+            st.frameUses.add(indirectHandle);
             if (st.boundProgramObj != null && st.boundProgramObj.vertexWriteReplay != null) vertexWriteReplayer.noteIndirectDraw();
         } finally {
             Tracy.endZone();
@@ -1360,7 +1391,9 @@ public class SDLGPURenderBackend extends RenderBackend {
         if (indirectGlId == 0) return;
         final long indirectHandle = resourceManager.getBufferHandle(indirectGlId);
         if (indirectHandle == 0) return;
-        computeBinder.executeComputeDispatch(s(), 0, 0, 0, indirectHandle, true, (int) offset);
+        final ContextState st = s();
+        computeBinder.executeComputeDispatch(st, 0, 0, 0, indirectHandle, true, (int) offset);
+        st.frameUses.add(indirectHandle);
     }
 
     public void beginComputeDispatchBatch() {
@@ -1373,7 +1406,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         computeBinder.endBatchPassIfOpen(st);
     }
 
-    /** Copies buffer sub data for SDLGPURenderBackend. */
     @Override public void copyBufferSubData(int readTarget, int writeTarget, long readOffset, long writeOffset, long size) {
         final int srcGlId = getBoundBuffer(readTarget);
         final int dstGlId = getBoundBuffer(writeTarget);
@@ -1406,11 +1438,7 @@ public class SDLGPURenderBackend extends RenderBackend {
                 try {
                     if (readUboStore(srcGlId, readOffset, buf, (int) size)) {
                         buf.position(0).limit((int) size);
-                        if (s().deferUploads) {
-                            enqueuePreCopied(buf, dstHandle, writeOffset, false);
-                        } else if (frameManager.getCommandBuffer() != 0) {
-                            resourceManager.uploadToBuffer(frameManager.ensureCopyPass(), buf, dstHandle, writeOffset, false);
-                        }
+                        writeStore(s(), buf, dstHandle, writeOffset, false);
                     }
                 } finally {
                     MemoryUtil.memFree(buf);
@@ -1419,8 +1447,12 @@ public class SDLGPURenderBackend extends RenderBackend {
             }
         }
 
-        if (s().deferUploads) {
-            final long dstHandle = resourceManager.getBufferHandle(dstGlId);
+        final ContextState cs = s();
+        drainMappedWrites(cs, srcGlId);
+        drainMappedWrites(cs, dstGlId);
+        final long srcHandle = resourceManager.getBufferHandle(srcGlId);
+        final long dstHandle = resourceManager.getBufferHandle(dstGlId);
+        if (cs.deferUploads && !cs.frameUses.contains(srcHandle) && !cs.frameUses.contains(dstHandle)) {
             if (dstHandle != 0) {
                 final long seq = TransferThread.nextSeq();
                 deferredCopyOp.readOffset = readOffset;
@@ -1433,19 +1465,19 @@ public class SDLGPURenderBackend extends RenderBackend {
                     wakeTransferThread();
                     return;
                 }
-                final long srcHandle = resourceManager.getBufferHandle(srcGlId);
                 if (srcHandle != 0) {
-                    resourceManager.flushUploadArena();
+                    noteTransferUse(cs, srcHandle);
+                    noteTransferUse(cs, dstHandle);
                     enqueueUpload(TransferThread.GpuCopyUpload.acquire(srcHandle, dstHandle, readOffset, writeOffset, size, seq));
                     wakeTransferThread();
                     return;
                 }
             }
         } else {
-            final long dstHandle = resourceManager.getBufferHandle(dstGlId);
             if (dstHandle != 0 && frameManager.getCommandBuffer() != 0) {
                 if (resourceManager.uploadFromPersistentMapping(srcGlId, readOffset, size,
                         dstHandle, writeOffset, dstGlId, frameManager.ensureCopyPass())) {
+                    cs.frameUses.add(dstHandle);
                     return;
                 }
             } else if (dstHandle == 0) {
@@ -1454,8 +1486,6 @@ public class SDLGPURenderBackend extends RenderBackend {
             }
         }
 
-        final long srcHandle = resourceManager.getBufferHandle(srcGlId);
-        final long dstHandle = resourceManager.getBufferHandle(dstGlId);
         if (srcHandle == 0 || dstHandle == 0) {
             LOG.warn("copyBufferSubData: src={} (handle={}) dst={} (handle={})", srcGlId, srcHandle, dstGlId, dstHandle);
             return;
@@ -1467,13 +1497,15 @@ public class SDLGPURenderBackend extends RenderBackend {
         }
         final long cp = frameManager.ensureCopyPass();
         if (cp == 0) return;
-        if (resourceManager.getBufferGlUsage(dstGlId) == GL15.GL_STREAM_READ && !isBoundAsSsbo(s(), dstGlId)) {
+        if (resourceManager.getBufferGlUsage(dstGlId) == GL15.GL_STREAM_READ && !isBoundAsSsbo(cs, dstGlId)) {
             readbackShadows.scheduleDownload(cp, srcHandle, readOffset, dstGlId, writeOffset, size);
         }
         try (var stack = MemoryStack.stackPush()) {
             final SDL_GPUBufferLocation src = SDL_GPUBufferLocation.calloc(stack).buffer(srcHandle).offset((int) readOffset);
             final SDL_GPUBufferLocation dst = SDL_GPUBufferLocation.calloc(stack).buffer(dstHandle).offset((int) writeOffset);
             SDL_CopyGPUBufferToBuffer(cp, src, dst, (int) size, false);
+            cs.frameUses.add(srcHandle);
+            cs.frameUses.add(dstHandle);
         }
     }
 
@@ -1485,6 +1517,7 @@ public class SDLGPURenderBackend extends RenderBackend {
     }
     @Override public void deleteTextures(int texture) {
         fboClearTracker.scrubPendingClearsForTexture(s(), texture);
+        s().ssboBindGen++;
         resourceManager.deleteTexture(texture);
     }
 
@@ -1497,6 +1530,13 @@ public class SDLGPURenderBackend extends RenderBackend {
     @Override public void bindTexture(int target, int texture) {
         if (isProxyTarget(target)) return;
         final ContextState st = s();
+        if (target == GL31.GL_TEXTURE_BUFFER) {
+            if (st.activeTextureUnit >= 0 && st.activeTextureUnit < st.boundBufferTextures.length && st.boundBufferTextures[st.activeTextureUnit] != texture) {
+                st.boundBufferTextures[st.activeTextureUnit] = texture;
+                st.ssboBindGen++;
+            }
+            return;
+        }
         if (st.activeTextureUnit >= 0 && st.activeTextureUnit < st.boundTextures.length) {
             if (st.boundTextures[st.activeTextureUnit] != texture) {
                 st.boundTextures[st.activeTextureUnit] = texture;
@@ -1521,7 +1561,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         return isProxyTarget(target) ? 0 : st.boundTextures[st.activeTextureUnit];
     }
 
-    /** Returns the requested mip levels result for SDLGPURenderBackend. */
     private int requestedMipLevels(int glId, int width, int height) {
         return Math.max(1, Math.min(resourceManager.getOrCreateTexSamplerState(glId).maxLevel + 1, PixelOps.defaultMipLevels(width, height)));
     }
@@ -1540,7 +1579,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         return resourceManager.ensureTextureLevels(glId, wanted);
     }
 
-    /** Prepares level0 storage for SDLGPURenderBackend. */
     private void ensureLevel0Storage(ContextState st, int glId, int target, int internalFormat, int width, int height, int depth, int format, boolean mipmapped) {
         final int numLevels = mipmapped ? requestedMipLevels(glId, width, height) : 1;
         final boolean bgraSwizzle = format == GL12.GL_BGRA && (internalFormat == GL11.GL_RGBA || internalFormat == GL11.GL_RGBA8);
@@ -1560,7 +1598,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         resourceManager.refreshTextureReferences(glId);
     }
 
-    /** Returns the drop storage if empty result for SDLGPURenderBackend. */
     private boolean dropStorageIfEmpty(ContextState st, int glId, int level, int width, int height, int depth) {
         if (width > 0 && height > 0 && depth > 0) return false;
         if (level == 0) {
@@ -1582,7 +1619,6 @@ public class SDLGPURenderBackend extends RenderBackend {
             && m.sdlFormat() == sdlFormat;
     }
 
-    /** Updates tex image2 d state for SDLGPURenderBackend. */
     @Override public void texImage2D(int target, int level, int internalFormat, int width, int height, int border, int format, int type, ByteBuffer pixels) {
         final ContextState st = s();
         if (isProxyTarget(target)) {
@@ -1609,7 +1645,6 @@ public class SDLGPURenderBackend extends RenderBackend {
     @Override public void texImage2D(int target, int level, int internalFormat, int width, int height, int border, int format, int type, IntBuffer pixels) {
         texImage2D(target, level, internalFormat, width, height, border, format, type, pixels != null ? MemoryUtil.memByteBuffer(pixels) : (ByteBuffer) null);
     }
-    /** Updates tex image3 d state for SDLGPURenderBackend. */
     @Override public void texImage3D(int target, int level, int internalFormat, int width, int height, int depth, int border, int format, int type, ByteBuffer pixels) {
         final ContextState st = s();
         if (isProxyTarget(target)) {
@@ -1640,7 +1675,6 @@ public class SDLGPURenderBackend extends RenderBackend {
     @Override public void texImage3D(int target, int level, int internalFormat, int width, int height, int depth, int border, int format, int type, IntBuffer pixels) {
         texImage3D(target, level, internalFormat, width, height, depth, border, format, type, pixels != null ? MemoryUtil.memByteBuffer(pixels) : (ByteBuffer) null);
     }
-    /** Updates tex image1 d state for SDLGPURenderBackend. */
     @Override public void texImage1D(int target, int level, int internalFormat, int width, int border, int format, int type, ByteBuffer pixels) {
         final ContextState st = s();
         if (isProxyTarget(target)) {
@@ -1657,7 +1691,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         textureOps.uploadTextureRegion(st, glId, resourceManager.getTextureMeta(glId), resourceManager.getTextureHandle(glId),
             pixels, 0, 0, width, 1, level, format, type);
     }
-    /** Updates tex image2 d state for SDLGPURenderBackend. */
     @Override public void texImage2D(int target, int level, int internalFormat, int width, int height, int border, int format, int type, long pixelBufferOffset) {
         final ContextState st = s();
         if (isProxyTarget(target)) {
@@ -1745,7 +1778,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         textureOps.copyTexSubImageImpl(cs, boundTextureFor(cs, target), level, xoffset, yoffset, x, y, width, height);
     }
 
-    /** Copies tex image2 d for SDLGPURenderBackend. */
     @Override public void copyTexImage2D(int target, int level, int internalFormat, int x, int y, int width, int height, int border) {
         final ContextState cs = s();
         final int destGlId = boundTextureFor(cs, target);
@@ -1787,6 +1819,18 @@ public class SDLGPURenderBackend extends RenderBackend {
     @Override public int getTexLevelParameteri(int target, int level, int pname) {
         final ContextState cs = s();
         if (isProxyTarget(target)) return cs.proxyTexture.levelParameter(target, level, pname);
+        if (target == GL31.GL_TEXTURE_BUFFER) {
+            final int store = resourceManager.getTextureBufferStore(cs.boundBufferTextures[cs.activeTextureUnit]);
+            return switch (pname) {
+                case GL31.GL_TEXTURE_BUFFER_DATA_STORE_BINDING -> store;
+                case GL11.GL_TEXTURE_INTERNAL_FORMAT -> store != 0 ? GL30.GL_R32UI : GL30.GL_R8;
+                case GL11.GL_TEXTURE_WIDTH -> store != 0 ? (int) (Math.min(resourceManager.getTextureStoreSize(store), device.storageBufferLimit()) / Integer.BYTES) : 0;
+                case GL11.GL_TEXTURE_HEIGHT -> store != 0 ? 1 : 0;
+                case GL43.GL_TEXTURE_BUFFER_SIZE -> store != 0 ? (int) resourceManager.getTextureStoreSize(store) : 0;
+                case GL43.GL_TEXTURE_BUFFER_OFFSET -> 0;
+                default -> throw new UnsupportedOperationException("glGetTexLevelParameteri(GL_TEXTURE_BUFFER, 0x" + Integer.toHexString(pname) + ") is not emulated on SDL GPU");
+            };
+        }
         final int glId = cs.boundTextures[cs.activeTextureUnit];
         final ResourceManager.TextureMeta meta = resourceManager.getTextureMeta(glId);
         if (meta == null) return 0;
@@ -1866,7 +1910,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         if (readBound) bindFramebuffer(GL30.GL_READ_FRAMEBUFFER, 0);
     }
 
-    /** Binds framebuffer for SDLGPURenderBackend. */
     @Override public void bindFramebuffer(int target, int framebuffer) {
         final ContextState cs = s();
         if (framebuffer == 0) framebuffer = cs.defaultFboId;
@@ -1905,7 +1948,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         cs.pipeline.markOutputDirty();
     }
 
-    /** Creates color targets for SDLGPURenderBackend. */
     private void makeColorTargets(FboState fbo) {
         for (int i = 0; i < fbo.colorAttachmentCount; i++) {
             final int glId = fbo.colorGlIds[i];
@@ -1917,7 +1959,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         fbo.targetsDirty = true;
     }
 
-    /** Updates framebuffer texture2 d state for SDLGPURenderBackend. */
     @Override public void framebufferTexture2D(int target, int attachment, int textarget, int texture, int level) {
         final ContextState cs = s();
         final int fboId = target == GL30.GL_READ_FRAMEBUFFER ? cs.boundReadFboId : cs.boundFboId;
@@ -1997,17 +2038,14 @@ public class SDLGPURenderBackend extends RenderBackend {
         }
     }
 
-    /** Updates framebuffer texture1 d state for SDLGPURenderBackend. */
     @Override public void framebufferTexture1D(int target, int attachment, int textarget, int texture, int level) {
         framebufferTexture2D(target, attachment, GL11.GL_TEXTURE_2D, texture, level);
     }
 
-    /** Updates framebuffer texture3 d state for SDLGPURenderBackend. */
     @Override public void framebufferTexture3D(int target, int attachment, int textarget, int texture, int level, int zoffset) {
         throw new UnsupportedOperationException("SDL-GPU FboState attachments store only texture and mip level; no depth-plane (layer_or_depth_plane) slot for glFramebufferTexture3D");
     }
 
-    /** Updates framebuffer texture layer state for SDLGPURenderBackend. */
     @Override public void framebufferTextureLayer(int target, int attachment, int texture, int level, int layer) {
         throw new UnsupportedOperationException("SDL-GPU FboState attachments store only texture and mip level; no array-layer slot for glFramebufferTextureLayer");
     }
@@ -2631,7 +2669,9 @@ public class SDLGPURenderBackend extends RenderBackend {
             int glType;
             int arrayLen = 1;
             boolean array = false;
-            if (prog.allSamplerNames.contains(name)) {
+            if (prog.allBufferTextureNames.contains(name)) {
+                glType = GL31.GL_UNSIGNED_INT_SAMPLER_BUFFER;
+            } else if (prog.allSamplerNames.contains(name)) {
                 glType = GL20.GL_SAMPLER_2D;
             } else {
                 ShaderManager.UniformMemberInfo umi = prog.anyBlockMemberInfo(loc);
@@ -2773,16 +2813,17 @@ public class SDLGPURenderBackend extends RenderBackend {
     private static int opaqueUnit(ShaderManager.ProgramObject prog, int location, int kind) {
         final String name = prog.locationName[location];
         if (name == null) return 0;
-        final int unit = kind == ShaderManager.ProgramObject.LOCATION_KIND_SAMPLER
-            ? prog.samplerTextureUnits.getInt(name)
-            : prog.imageTextureUnits.getInt(name);
+        final int unit = switch (kind) {
+            case ShaderManager.ProgramObject.LOCATION_KIND_SAMPLER -> prog.samplerTextureUnits.getInt(name);
+            case ShaderManager.ProgramObject.LOCATION_KIND_BUFFER_TEXTURE -> prog.locationSamplerUnit[location];
+            default -> prog.imageTextureUnits.getInt(name);
+        };
         return Math.max(unit, 0);
     }
     @Override public void getShaderSource(int shader, IntBuffer length, ByteBuffer source) {
         writeUtf8(shaderManager.getShaderSource(shader), length, source);
     }
 
-    /** Updates integer uniforms and invalidates sampler bindings when units change. */
     @Override public void uniform1i(int location, int v0) {
         if (location < 0) return;
         final ContextState st = s();
@@ -2801,6 +2842,14 @@ public class SDLGPURenderBackend extends RenderBackend {
             }
             if (kind == ShaderManager.ProgramObject.LOCATION_KIND_IMAGE) {
                 prog.imageTextureUnits.put(prog.locationName[location], v0);
+                return;
+            }
+            if (kind == ShaderManager.ProgramObject.LOCATION_KIND_BUFFER_TEXTURE) {
+                if (prog.locationSamplerUnit[location] != v0) {
+                    prog.locationSamplerUnit[location] = v0;
+                    prog.setBufferTextureUnit(prog.locationName[location], v0);
+                    st.ssboBindGen++;
+                }
                 return;
             }
             if (debugLabels.isEnabled() && !inBounds && !prog.allSamplerNames.isEmpty() && v0 >= 0 && v0 <= 31) {
@@ -2963,7 +3012,7 @@ public class SDLGPURenderBackend extends RenderBackend {
             unbindDeletedBuffer(s(), buffer);
         }
         readbackShadows.release(buffer);
-        resourceManager.deleteBuffer(buffer);
+        resourceManager.deleteBufferName(buffer);
     }
 
     private static void unbindDeletedBuffer(ContextState st, int buffer) {
@@ -2988,6 +3037,7 @@ public class SDLGPURenderBackend extends RenderBackend {
         if (st.boundCopyWriteBuffer == buffer) st.boundCopyWriteBuffer = 0;
         if (st.boundUniformBuffer == buffer) st.boundUniformBuffer = 0;
         if (st.boundSSBO == buffer) st.boundSSBO = 0;
+        if (st.boundTextureBuffer == buffer) st.boundTextureBuffer = 0;
         if (st.boundPixelPackBuffer == buffer) st.boundPixelPackBuffer = 0;
         if (st.boundPixelUnpackBuffer == buffer) st.boundPixelUnpackBuffer = 0;
         boolean uboChanged = false;
@@ -3029,6 +3079,7 @@ public class SDLGPURenderBackend extends RenderBackend {
                 st.boundSSBO = buffer;
                 onBufferContentsWritten(buffer);
             }
+            case GL31.GL_TEXTURE_BUFFER -> st.boundTextureBuffer = buffer;
         }
     }
     @Override public void bindBufferBase(int target, int index, int buffer) {
@@ -3114,8 +3165,20 @@ public class SDLGPURenderBackend extends RenderBackend {
         respecifyStore(cs, target, glId, size, usage);
     }
 
-    /** Updates respecify store state for SDLGPURenderBackend. */
+    private int attachedUsage(int glId) {
+        if (!resourceManager.isTextureBufferStore(glId)) return 0;
+        s().ssboBindGen++;
+        final int usage = resourceManager.getBufferUsage(glId);
+        return usage != 0 ? usage : FormatMap.mapBufferUsage(GL31.GL_TEXTURE_BUFFER);
+    }
+
+    private void refuseUniformStoreWhileAttached(int target, int glId) {
+        if (target != GL31.GL_UNIFORM_BUFFER || !resourceManager.isTextureBufferStore(glId)) return;
+        throw new UnsupportedOperationException("glBufferData(GL_UNIFORM_BUFFER): buffer " + glId + " is attached to a buffer texture, and SDL GPU keeps uniform buffer contents on the CPU where texelFetch cannot read them; allocate it through GL_TEXTURE_BUFFER");
+    }
+
     private void respecifyStore(ContextState cs, int target, int glId, long size, int usage) {
+        refuseUniformStoreWhileAttached(target, glId);
         freePlainMappingFor(glId, true);
         if (target == GL31.GL_UNIFORM_BUFFER) {
             resourceManager.recordBufferGlParams(glId, usage, BufferParams.MUTABLE_STORE);
@@ -3124,17 +3187,27 @@ public class SDLGPURenderBackend extends RenderBackend {
                 resourceManager.recordBufferSizeOnly(glId, size);
                 final ByteBuffer shadow = resourceManager.getOrAllocUboShadow(glId, (int) size);
                 shadow.position(0).limit((int) size);
-                for (int i = 0; i < (int) size; i += 8) shadow.putLong(i, 0L);
+                MemoryUtil.memSet(shadow, 0);
                 cs.uboRangeGen++;
             }
             return;
         }
-        final int sdlUsage = FormatMap.mapBufferUsage(target);
+        final int sdlUsage = attachedUsage(glId) | FormatMap.mapBufferUsage(target);
         readbackShadows.release(glId);
         resourceManager.deleteBuffer(glId);
         resourceManager.createBuffer(glId, sdlUsage, size);
         resourceManager.recordBufferGlParams(glId, usage, BufferParams.MUTABLE_STORE);
-        if (target == GL15.GL_ARRAY_BUFFER) cs.bumpAttribStateGen();
+        rebindReplacedStore(cs, glId);
+    }
+
+    private static void rebindReplacedStore(ContextState cs, int glId) {
+        for (int i = 0; i < ContextState.MAX_VERTEX_ATTRIBS; i++) {
+            if (cs.currentVao.bindingBuffer[i] == glId) {
+                cs.bumpAttribStateGen();
+                break;
+            }
+        }
+        if (isBoundAsSsbo(cs, glId)) cs.ssboBindGen++;
     }
 
     private void freePlainMappingFor(int glId, boolean warn) {
@@ -3170,8 +3243,8 @@ public class SDLGPURenderBackend extends RenderBackend {
         respecifyStore(cs, target, glId, data, usage);
     }
 
-    /** Updates respecify store state for SDLGPURenderBackend. */
     private void respecifyStore(ContextState cs, int target, int glId, ByteBuffer data, int usage) {
+        refuseUniformStoreWhileAttached(target, glId);
         final long dataSize = data.remaining();
         freePlainMappingFor(glId, true);
         if (target == GL31.GL_UNIFORM_BUFFER) {
@@ -3187,12 +3260,12 @@ public class SDLGPURenderBackend extends RenderBackend {
             }
             return;
         }
-        final int sdlUsage = FormatMap.mapBufferUsage(target);
+        final int sdlUsage = attachedUsage(glId) | FormatMap.mapBufferUsage(target);
         readbackShadows.release(glId);
         resourceManager.deleteBuffer(glId);
         final long handle = resourceManager.createBuffer(glId, sdlUsage, dataSize);
         resourceManager.recordBufferGlParams(glId, usage, BufferParams.MUTABLE_STORE);
-        if (target == GL15.GL_ARRAY_BUFFER) cs.bumpAttribStateGen();
+        rebindReplacedStore(cs, glId);
         if (target == GL15.GL_ELEMENT_ARRAY_BUFFER && dataSize > 0
                 && (cs.primitiveRestartEnabled || resourceManager.hasEboShadow(glId))) {
             persistentSync.mirrorEboShadow(glId, data, 0, (int) dataSize);
@@ -3201,11 +3274,7 @@ public class SDLGPURenderBackend extends RenderBackend {
             resourceManager.mirrorArrayShadowFull(glId, data);
         }
         if (handle != 0) {
-            if (cs.deferUploads) {
-                enqueuePreCopied(data, handle, 0, false);
-            } else if (frameManager.getCommandBuffer() != 0) {
-                resourceManager.uploadToBuffer(frameManager.ensureCopyPass(), data, handle, 0, false);
-            }
+            writeStore(cs, data, handle, 0, false);
             onBufferContentsWritten(glId);
         }
     }
@@ -3263,11 +3332,14 @@ public class SDLGPURenderBackend extends RenderBackend {
         MemoryUtil.memFree(buf);
     }
 
-    /** Updates buffer sub data state for SDLGPURenderBackend. */
     @Override public void bufferSubData(int target, long offset, ByteBuffer data) {
         final ContextState cs = s();
         final int glId = cs.getBoundBuffer(target);
         if (glId == 0 || data == null) return;
+        writeSubData(cs, target, glId, offset, data);
+    }
+
+    private void writeSubData(ContextState cs, int target, int glId, long offset, ByteBuffer data) {
         if (target == GL31.GL_UNIFORM_BUFFER) {
             final ByteBuffer shadow = resourceManager.getUboShadow(glId);
             if (shadow != null) {
@@ -3278,8 +3350,8 @@ public class SDLGPURenderBackend extends RenderBackend {
                 shadow.position(0);
                 ByteRegionCopy.copyByteRegion(data, data.position(), shadow, (int) offset, data.remaining());
                 cs.uboRangeGen++;
+                return;
             }
-            return;
         }
         if (target == GL15.GL_ELEMENT_ARRAY_BUFFER
                 && (cs.primitiveRestartEnabled || resourceManager.hasEboShadow(glId))) {
@@ -3290,9 +3362,11 @@ public class SDLGPURenderBackend extends RenderBackend {
         }
         final long handle = resourceManager.getBufferHandle(glId);
         if (handle != 0) {
+            drainMappedWrites(cs, glId);
             if (target == GL43.GL_SHADER_STORAGE_BUFFER) {
                 if (frameManager.getCommandBuffer() != 0) {
                     resourceManager.uploadToBuffer(frameManager.ensureCopyPass(), data, handle, offset, true);
+                    cs.frameUses.add(handle);
                 } else {
                     FrameManager.warnDroppedOutsideFrame(droppedSsboWriteWarned, "bufferSubData(GL_SHADER_STORAGE_BUFFER)");
                     droppedSsboWriteWarned = true;
@@ -3300,12 +3374,7 @@ public class SDLGPURenderBackend extends RenderBackend {
                 onBufferContentsWritten(glId);
                 return;
             }
-            final boolean cycle = target == GL40.GL_DRAW_INDIRECT_BUFFER;
-            if (cs.deferUploads) {
-                enqueuePreCopied(data, handle, offset, cycle);
-            } else if (frameManager.getCommandBuffer() != 0) {
-                resourceManager.uploadToBuffer(frameManager.ensureCopyPass(), data, handle, offset, cycle);
-            }
+            writeStore(cs, data, handle, offset, false);
             onBufferContentsWritten(glId);
         }
     }
@@ -3342,7 +3411,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         return mapBufferRange(target, 0, length, BufferParams.accessEnumToBits(access));
     }
 
-    /** Returns the unmap buffer result for SDLGPURenderBackend. */
     @Override public boolean unmapBuffer(int target) {
         final ContextState cs = s();
         final int glId = cs.getBoundBuffer(target);
@@ -3362,16 +3430,13 @@ public class SDLGPURenderBackend extends RenderBackend {
         final ByteBuffer staging = m.staging;
         m.staging = null;
         final boolean writeMap = (m.accessFlags & GL30.GL_MAP_WRITE_BIT) != 0;
+        final boolean unordered = (m.accessFlags & GL30.GL_MAP_UNSYNCHRONIZED_BIT) != 0;
 
         if (target == GL30.GL_PIXEL_UNPACK_BUFFER) {
             staging.position(0).limit((int) m.length);
             final long gpuHandle = resourceManager.getBufferHandle(glId);
             if (writeMap && gpuHandle != 0) {
-                if (cs.deferUploads) {
-                    enqueuePreCopied(staging, gpuHandle, m.offset, false);
-                } else if (frameManager.getCommandBuffer() != 0) {
-                    resourceManager.uploadToBuffer(frameManager.ensureCopyPass(), staging, gpuHandle, m.offset, false);
-                }
+                writeStore(cs, staging, gpuHandle, m.offset, unordered);
                 onBufferContentsWritten(glId);
             }
             final ByteBuffer old = resourceManager.putPboStaging(glId, staging);
@@ -3379,8 +3444,8 @@ public class SDLGPURenderBackend extends RenderBackend {
             return true;
         }
 
-        if (target == GL31.GL_UNIFORM_BUFFER) {
-            final ByteBuffer shadow = resourceManager.getUboShadow(glId);
+        final ByteBuffer shadow = target == GL31.GL_UNIFORM_BUFFER ? resourceManager.getUboShadow(glId) : null;
+        if (target == GL31.GL_UNIFORM_BUFFER && (shadow != null || resourceManager.getBufferHandle(glId) == 0)) {
             if (writeMap && shadow != null && m.offset + m.length <= shadow.capacity()) {
                 staging.position(0).limit((int) m.length);
                 shadow.position((int) m.offset).limit((int) (m.offset + m.length));
@@ -3401,14 +3466,16 @@ public class SDLGPURenderBackend extends RenderBackend {
         staging.position(0).limit((int) m.length);
         final long gpuHandle;
         if (m.invalidate) {
-            final int sdlUsage = FormatMap.mapBufferUsage(0);
+            final int previousUsage = resourceManager.getBufferUsage(glId);
+            final int attachedUsage = attachedUsage(glId);
+            final int sdlUsage = attachedUsage != 0 ? attachedUsage : target == GL31.GL_UNIFORM_BUFFER || previousUsage == FormatMap.mapBufferUsage(GL31.GL_TEXTURE_BUFFER) ? previousUsage : FormatMap.mapBufferUsage(0);
             final long glSize = Math.max(resourceManager.getBufferSize(glId), m.length);
             final int glUsage = resourceManager.getBufferGlUsage(glId);
             final int storageFlags = resourceManager.getBufferStorageFlags(glId);
             resourceManager.deleteBuffer(glId);
             gpuHandle = resourceManager.createBuffer(glId, sdlUsage, glSize);
             resourceManager.recordBufferGlParams(glId, glUsage, storageFlags);
-            cs.bumpAttribStateGen();
+            rebindReplacedStore(cs, glId);
         } else {
             gpuHandle = resourceManager.getBufferHandle(glId);
         }
@@ -3426,11 +3493,7 @@ public class SDLGPURenderBackend extends RenderBackend {
             staging.position(0).limit(len);
         }
         if (gpuHandle != 0) {
-            if (cs.deferUploads) {
-                enqueuePreCopied(staging, gpuHandle, m.offset, false);
-            } else if (frameManager.getCommandBuffer() != 0) {
-                resourceManager.uploadToBuffer(frameManager.ensureCopyPass(), staging, gpuHandle, m.offset, false);
-            }
+            writeStore(cs, staging, gpuHandle, m.offset, unordered);
             onBufferContentsWritten(glId);
         }
 
@@ -3474,7 +3537,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         return staging;
     }
 
-    /** Updates seed mapped staging state for SDLGPURenderBackend. */
     private void seedMappedStaging(int target, int glId, long offset, long length, ByteBuffer staging) {
         final int len = (int) length;
         if (readUboStore(glId, offset, staging, len)) {
@@ -3501,7 +3563,7 @@ public class SDLGPURenderBackend extends RenderBackend {
             staging.position(0).limit(len);
             return;
         }
-        if (target == GL31.GL_UNIFORM_BUFFER) {
+        if (target == GL31.GL_UNIFORM_BUFFER && resourceManager.getUboShadow(glId) != null) {
             MemoryUtil.memSet(staging, 0);
             return;
         }
@@ -3593,7 +3655,6 @@ public class SDLGPURenderBackend extends RenderBackend {
     private void recordImmutableStorage(int glId, int flags) {
         resourceManager.recordBufferGlParams(glId, GL15.GL_DYNAMIC_DRAW, flags);
     }
-    /** Returns buffer sub data for SDLGPURenderBackend. */
     @Override public void getBufferSubData(int target, long offset, ByteBuffer data) {
         final int glId = getBoundBuffer(target);
         if (glId == 0 || data == null) return;
@@ -3608,13 +3669,12 @@ public class SDLGPURenderBackend extends RenderBackend {
         downloadBufferBlocking(handle, (int) offset, rem, data);
     }
 
-    /** Invalidates CPU shadows after a GPU buffer write. */
     private void onBufferContentsWritten(int glId) {
         resourceManager.markBufferContentsDefined(glId);
         readbackShadows.invalidateAll(glId);
     }
 
-    /** Reports buffers that GPU passes may modify through SSBO bindings. */
+    // An SSBO-bound buffer can be written by any later GPU pass, so it is never shadowed.
     private static boolean isBoundAsSsbo(ContextState st, int glId) {
         if (st.boundSSBO == glId) return true;
         for (int i = 0; i < ContextState.MAX_INDEXED_BUFFERS; i++) {
@@ -3623,7 +3683,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         return false;
     }
 
-    /** Reads a buffered UBO value from its CPU shadow. */
     private boolean readUboStore(int glId, long offset, ByteBuffer dst, int len) {
         final ByteBuffer shadow = resourceManager.getUboShadow(glId);
         if (shadow == null) return false;
@@ -3916,6 +3975,27 @@ public class SDLGPURenderBackend extends RenderBackend {
     @Override public void textureParameteriv(int texture, int target, int pname, IntBuffer params) {
         if (params.remaining() > 0) textureParameteri(texture, target, pname, params.get(params.position()));
     }
+    @Override public void texBuffer(int target, int internalFormat, int buffer) {
+        final ContextState st = s();
+        if (target != GL31.GL_TEXTURE_BUFFER || st.boundBufferTextures[st.activeTextureUnit] == 0) return;
+        if (internalFormat != GL30.GL_R32UI) {
+            throw new UnsupportedOperationException("glTexBuffer internal format 0x" + Integer.toHexString(internalFormat) + ": SDL GPU emulates buffer textures as uint storage buffers, so only GL_R32UI is supported");
+        }
+        if (resourceManager.getBufferHandle(buffer) != 0 && (resourceManager.getBufferUsage(buffer) & SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ) == 0) {
+            throw new UnsupportedOperationException("glTexBuffer: the storage of buffer " + buffer + " is allocated through another target, so SDL GPU cannot bind it as the storage buffer that emulates a buffer texture; allocate it through GL_TEXTURE_BUFFER");
+        }
+        if (resourceManager.getUboShadow(buffer) != null) {
+            throw new UnsupportedOperationException("glTexBuffer: the storage of buffer " + buffer + " is allocated through GL_UNIFORM_BUFFER, and SDL GPU keeps uniform buffer contents on the CPU where texelFetch cannot read them; allocate it through GL_TEXTURE_BUFFER");
+        }
+        resourceManager.setTextureBufferStore(st.boundBufferTextures[st.activeTextureUnit], buffer);
+        st.ssboBindGen++;
+    }
+    @Override public void texBufferRange(int target, int internalformat, int buffer, long offset, long size) {
+        if (buffer != 0 && (offset != 0 || size != resourceManager.getBufferSize(buffer))) {
+            throw new UnsupportedOperationException("glTexBufferRange offset " + offset + " size " + size + " of buffer " + buffer + " (" + resourceManager.getBufferSize(buffer) + " bytes): SDL GPU binds storage buffers whole, so only the full buffer can be attached");
+        }
+        texBuffer(target, internalformat, buffer);
+    }
     @Override public void texStorage2D(int target, int levels, int internalFormat, int width, int height) {
         final ContextState st = s();
         if (isProxyTarget(target)) {
@@ -3931,7 +4011,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         resourceManager.createTexture(glId, target, internalFormat, w, h, d, levels);
         resourceManager.refreshTextureReferences(glId);
     }
-    /** Generates texture mipmaps and records the resulting texture write. */
     @Override public void generateTextureMipmap(int texture) {
         if (resourceManager.getTextureHandle(texture) == 0 || frameManager.getCommandBuffer() == 0) return;
         ResourceManager.TextureMeta meta = resourceManager.getTextureMeta(texture);
@@ -3953,7 +4032,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         SDL_GenerateMipmapsForGPUTexture(frameManager.getCommandBuffer(), texHandle);
         resourceManager.markTextureWritten(texHandle);
     }
-    /** Updates texture image2 dext state for SDLGPURenderBackend. */
     @Override public void textureImage2DEXT(int texture, int target, int level, int internalformat, int width, int height, int border, int format, int type, ByteBuffer pixels) {
         if (texture == 0) return;
         final ContextState st = s();
@@ -4142,24 +4220,29 @@ public class SDLGPURenderBackend extends RenderBackend {
     @Override public void namedBufferData(int buffer, long size, int usage) {
         if (buffer == 0 || size <= 0) return;
         if (refuseImmutable(buffer, "glNamedBufferData on immutable storage")) return;
-        final int sdlUsage = FormatMap.mapBufferUsage(GL15.GL_ARRAY_BUFFER);
+        final int attachedUsage = attachedUsage(buffer);
+        final int sdlUsage = attachedUsage != 0 ? attachedUsage : FormatMap.mapBufferUsage(GL15.GL_ARRAY_BUFFER);
         freePlainMappingFor(buffer, true);
         readbackShadows.release(buffer);
         resourceManager.deleteBuffer(buffer);
         resourceManager.createBuffer(buffer, sdlUsage, size);
         resourceManager.recordBufferGlParams(buffer, usage, BufferParams.MUTABLE_STORE);
+        rebindReplacedStore(s(), buffer);
     }
     @Override public void namedBufferData(int buffer, ByteBuffer data, int usage) {
         if (buffer == 0 || data == null) return;
         if (refuseImmutable(buffer, "glNamedBufferData on immutable storage")) return;
-        final int sdlUsage = FormatMap.mapBufferUsage(GL15.GL_ARRAY_BUFFER);
+        final int attachedUsage = attachedUsage(buffer);
+        final int sdlUsage = attachedUsage != 0 ? attachedUsage : FormatMap.mapBufferUsage(GL15.GL_ARRAY_BUFFER);
         freePlainMappingFor(buffer, true);
         readbackShadows.release(buffer);
         resourceManager.deleteBuffer(buffer);
         final long handle = resourceManager.createBuffer(buffer, sdlUsage, data.remaining());
         resourceManager.recordBufferGlParams(buffer, usage, BufferParams.MUTABLE_STORE);
-        if (handle != 0 && frameManager.getCommandBuffer() != 0) {
-            resourceManager.uploadToBuffer(frameManager.ensureCopyPass(), data, handle, 0, false);
+        final ContextState cs = s();
+        rebindReplacedStore(cs, buffer);
+        if (handle != 0) {
+            writeStore(cs, data, handle, 0, false);
             onBufferContentsWritten(buffer);
         }
     }
@@ -4168,18 +4251,14 @@ public class SDLGPURenderBackend extends RenderBackend {
     }
     @Override public void namedBufferSubData(int buffer, long offset, ByteBuffer data) {
         if (buffer == 0 || data == null) return;
-        final long handle = resourceManager.getBufferHandle(buffer);
-        if (handle != 0 && frameManager.getCommandBuffer() != 0) {
-            resourceManager.uploadToBuffer(frameManager.ensureCopyPass(), data, handle, offset, false);
-            onBufferContentsWritten(buffer);
-        }
+        final int target = resourceManager.getUboShadow(buffer) != null ? GL31.GL_UNIFORM_BUFFER : resourceManager.hasEboShadow(buffer) ? GL15.GL_ELEMENT_ARRAY_BUFFER : GL15.GL_ARRAY_BUFFER;
+        writeSubData(s(), target, buffer, offset, data);
     }
     @Override public void copyTextureSubImage2D(int texture, int target, int level, int xoffset, int yoffset, int x, int y, int width, int height) {
         textureOps.copyTexSubImageImpl(s(),texture, level, xoffset, yoffset, x, y, width, height);
     }
 
 
-    /** Returns texture parameteri for SDLGPURenderBackend. */
     @Override public int getTextureParameteri(int texture, int target, int pname) {
         final TextureSamplerState ss = resourceManager.getTexSamplerState(texture);
         if (ss == null) {
@@ -4234,7 +4313,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         };
     }
 
-    /** Answers GL integer queries from tracked state and SDL resource limits. */
     @Override public int getInteger(int pname) {
         final ContextState cs = s();
         return switch (pname) {
@@ -4253,13 +4331,14 @@ public class SDLGPURenderBackend extends RenderBackend {
             case GL30.GL_MINOR_VERSION -> 6;
             case GL30.GL_NUM_EXTENSIONS -> ADVERTISED_EXTENSIONS.length;
             case GL42.GL_MAX_IMAGE_UNITS -> 8;
-            case GL43.GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS -> 8;
+            case GL43.GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, GL43.GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS -> 8;
             case GL43.GL_MAX_DEBUG_GROUP_STACK_DEPTH -> 64;
             case GL43.GL_MAX_LABEL_LENGTH -> 256;
             case GL43.GL_MAX_DEBUG_MESSAGE_LENGTH -> 1024;
             case GL11.GL_DRAW_BUFFER -> drawBufferEnum(cs.boundFboId, cs.defaultFboId);
             case GL11.GL_READ_BUFFER -> readBufferEnum(cs.boundReadFboId, cs.defaultFboId);
             case GL11.GL_TEXTURE_BINDING_2D, GL11.GL_TEXTURE_BINDING_1D, GL12.GL_TEXTURE_BINDING_3D, GL13.GL_TEXTURE_BINDING_CUBE_MAP, GL30.GL_TEXTURE_BINDING_1D_ARRAY, GL30.GL_TEXTURE_BINDING_2D_ARRAY, GL31.GL_TEXTURE_BINDING_RECTANGLE, GL40.GL_TEXTURE_BINDING_CUBE_MAP_ARRAY -> cs.boundTexture(cs.activeTextureUnit);
+            case GL31.GL_TEXTURE_BINDING_BUFFER -> cs.boundBufferTextures[cs.activeTextureUnit];
             case GL11.GL_DEPTH_BITS -> getFramebufferAttachmentParameteri(GL30.GL_DRAW_FRAMEBUFFER, GL11.GL_DEPTH, GL30.GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE);
             case GL11.GL_STENCIL_BITS -> getFramebufferAttachmentParameteri(GL30.GL_DRAW_FRAMEBUFFER, GL11.GL_STENCIL, GL30.GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE);
             case GL11.GL_PACK_ALIGNMENT -> cs.pixelStore.packAlignment;
@@ -4293,13 +4372,15 @@ public class SDLGPURenderBackend extends RenderBackend {
         return bufferEnum(fboId, fbo == null ? -1 : fbo.readBufferIndex);
     }
 
-    static int deviceLimit(int pname) {
+    int deviceLimit(int pname) {
         return switch (pname) {
             case GL20.GL_MAX_VERTEX_UNIFORM_COMPONENTS, GL20.GL_MAX_FRAGMENT_UNIFORM_COMPONENTS -> MAX_UNIFORM_COMPONENTS_PER_STAGE;
             case GL30.GL_MAX_ARRAY_TEXTURE_LAYERS -> MAX_ARRAY_TEXTURE_LAYERS;
             case GL11.GL_MAX_TEXTURE_SIZE -> MAX_TEXTURE_SIZE;
             case GL12.GL_MAX_3D_TEXTURE_SIZE -> MAX_3D_TEXTURE_SIZE;
             case GL13.GL_MAX_CUBE_MAP_TEXTURE_SIZE -> MAX_CUBE_MAP_TEXTURE_SIZE;
+            case GL31.GL_MAX_TEXTURE_BUFFER_SIZE -> (int) (device.storageBufferLimit() / Integer.BYTES);
+            case GL43.GL_MAX_SHADER_STORAGE_BLOCK_SIZE -> (int) device.storageBufferLimit();
             case EXTTextureFilterAnisotropic.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT -> (int) MAX_ANISOTROPY;
             default -> -1;
         };
@@ -4412,7 +4493,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         }
         return true;
     }
-    /** Clears buffer sub data for SDLGPURenderBackend. */
     @Override public void clearBufferSubData(int target, int internalFormat, long offset, long size, int format, int type, ByteBuffer data) {
         final int glId = getBoundBuffer(target);
         if (glId == 0 || size <= 0) return;
@@ -4434,7 +4514,9 @@ public class SDLGPURenderBackend extends RenderBackend {
         final long handle = resourceManager.getBufferHandle(glId);
         if (handle == 0 || frameManager.getCommandBuffer() == 0) return;
 
-        final boolean defer = s().deferUploads && target != GL43.GL_SHADER_STORAGE_BUFFER;
+        final ContextState cs = s();
+        drainMappedWrites(cs, glId);
+        final boolean defer = cs.deferUploads && target != GL43.GL_SHADER_STORAGE_BUFFER && !cs.frameUses.contains(handle);
         // Undeferred clears stage one large pattern and upload it repeatedly
         final int chunkBytes = (int) Math.min(size, defer ? CLEAR_CHUNK_BYTES : FILL_CHUNK_BYTES);
         final int alignedChunk = (chunkBytes / elemBytes) * elemBytes;
@@ -4452,6 +4534,7 @@ public class SDLGPURenderBackend extends RenderBackend {
             chunk.position(0).limit(alignedChunk);
             if (!defer) {
                 resourceManager.fillBuffer(frameManager.ensureCopyPass(), chunk, handle, offset, size);
+                cs.frameUses.add(handle);
                 return;
             }
             long remaining = size;
@@ -4459,7 +4542,7 @@ public class SDLGPURenderBackend extends RenderBackend {
             while (remaining > 0) {
                 final int n = (int) Math.min(remaining, alignedChunk);
                 chunk.position(0).limit(n);
-                enqueuePreCopied(chunk, handle, writeOffset, false);
+                enqueuePreCopied(chunk, handle, writeOffset);
                 remaining -= n;
                 writeOffset += n;
             }
@@ -4531,7 +4614,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         }
     }
 
-    /** Copies an image region and invalidates moved-sampler copies of the destination. */
     @Override public void copyImageSubData(int srcName, int srcTarget, int srcLevel, int srcX, int srcY, int srcZ,
                                             int dstName, int dstTarget, int dstLevel, int dstX, int dstY, int dstZ,
                                             int srcWidth, int srcHeight, int srcDepth) {
@@ -4702,7 +4784,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         }
     }
 
-    /** Handles issue draw arrays instanced. */
     @Override
     protected void issueDrawArraysInstanced(int mode, int first, int count, int primcount) {
         if (count <= 0 || primcount <= 0) return;
@@ -4721,7 +4802,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         captureVertexWrites(st, first, count, primcount, 0, 0, 0);
     }
 
-    /** Handles issue multi draw arrays. */
     @Override
     protected void issueMultiDrawArrays(int mode, IntBuffer firsts, IntBuffer counts) {
         if (firsts == null || counts == null) return;
@@ -4793,7 +4873,6 @@ public class SDLGPURenderBackend extends RenderBackend {
         boundRenderbufferId = renderbuffer;
     }
 
-    /** Updates renderbuffer storage state for SDLGPURenderBackend. */
     @Override
     public void renderbufferStorage(int target, int internalformat, int width, int height) {
         texStorageImpl(s(), boundRenderbufferId, GL11.GL_TEXTURE_2D, internalformat, width, height, 1, 1);
@@ -4829,7 +4908,8 @@ public class SDLGPURenderBackend extends RenderBackend {
         long readOffset, size, dstHandle, writeOffset, seq;
         @Override
         public void accept(PersistentMapping src, PersistentMapping dst) {
-            enqueueUpload(TransferThread.StagingReadUpload.acquire(src.staging, src.stagingIndex(readOffset), size, dstHandle, writeOffset, seq, false));
+            noteTransferUse(s(), dstHandle);
+            enqueueUpload(TransferThread.StagingReadUpload.acquire(src.staging, src.stagingIndex(readOffset), size, dstHandle, writeOffset, seq));
             if (dst != null) PersistentBufferSync.mirrorPersistentCopy(src, readOffset, dst, writeOffset, size);
         }
     }

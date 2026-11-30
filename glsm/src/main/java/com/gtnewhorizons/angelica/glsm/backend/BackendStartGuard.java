@@ -21,20 +21,22 @@ public final class BackendStartGuard {
     private static int strikes;
     private static boolean pending;
     private static boolean tripped;
+    private static boolean counting;
 
     private BackendStartGuard() {}
 
-    /** Checks consecutive device-start failures and prepares the SDL GPU startup guard. */
     public static boolean begin(File dir, boolean sdlGpuConfigured, boolean flagForced, int requirementsRevision, String requestedDriver) {
         marker = new File(dir, "sdlgpu-starting");
         verified = new File(dir, "sdlgpu-verified");
         key = requirementsRevision + "/" + requestedDriver;
-        pending = tripped = false;
+        pending = tripped = counting = false;
+        strikes = 0;
         if (flagForced) return false;
         if (!sdlGpuConfigured) {
             delete(marker);
             return false;
         }
+        counting = true;
         if (key.equals(read(verified))) return false;
         final String count = read(marker);
         final Integer parsed = count == null ? null : Ints.tryParse(count.trim());
@@ -54,17 +56,21 @@ public final class BackendStartGuard {
         return false;
     }
 
-    /** Records an attempt immediately before SDL GPU device initialization. */
     public static void arm() {
         if (pending) write(marker, Integer.toString(strikes + 1));
     }
 
-    /** Clears the failure marker after successful device initialization. */
     public static void disarm() {
         if (pending) delete(marker);
     }
 
-    /** Remembers a successful startup for the current driver and requirements revision. */
+    public static void strike() {
+        if (!counting) return;
+        delete(verified);
+        write(marker, Integer.toString(strikes + 1));
+        pending = false;
+    }
+
     public static void latch() {
         if (!pending) return;
         pending = false;
@@ -76,7 +82,6 @@ public final class BackendStartGuard {
         return tripped;
     }
 
-    /** Reads a UTF-8 startup marker while tolerating missing or unreadable files. */
     private static String read(File file) {
         try {
             return file.isFile() ? new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8) : null;
@@ -86,7 +91,6 @@ public final class BackendStartGuard {
         }
     }
 
-    /** Creates the marker directory and writes UTF-8 startup state. */
     private static void write(File file, String content) {
         try {
             Files.createDirectories(file.toPath().getParent());
@@ -96,7 +100,6 @@ public final class BackendStartGuard {
         }
     }
 
-    /** Removes a startup marker and logs any deletion failure. */
     private static void delete(File file) {
         if (file.isFile() && !file.delete()) LOGGER.warn("Could not delete {}", file);
     }

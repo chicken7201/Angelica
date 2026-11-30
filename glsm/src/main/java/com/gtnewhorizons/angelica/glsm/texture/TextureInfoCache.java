@@ -38,24 +38,20 @@ public class TextureInfoCache {
     private TextureInfoCache() {
     }
 
-    /** Deletes count for TextureInfoCache. */
     public int deleteCount() {
         return deleteCount;
     }
 
-    /** Adds delete listener for TextureInfoCache. */
     public void addDeleteListener(IntConsumer listener) {
         deleteListeners.add(listener);
     }
 
-    /** Updates on contents changed state for TextureInfoCache. */
     public void onContentsChanged(int texture) {
         if (texture <= 0) return;
         final TextureInfo info = getInfo(texture);
         if (info != null) info.bumpUploadGeneration();
     }
 
-    /** Updates on written outside uploads state for TextureInfoCache. */
     public void onWrittenOutsideUploads(int texture) {
         if (texture <= 0) return;
         final TextureInfo info = getInfo(texture);
@@ -64,7 +60,6 @@ public class TextureInfoCache {
         info.changeStamp++;
     }
 
-    /** Updates define level zero state for TextureInfoCache. */
     private void defineLevelZero(int texture, int target, int internalformat, int width, int height) {
         final TextureInfo info = getInfo(texture);
         if (info == null) return;
@@ -91,32 +86,35 @@ public class TextureInfoCache {
         }
     }
 
-    /** Updates on tex image2 d state for TextureInfoCache. */
     public void onTexImage2D(int target, int level, int internalformat, int width, int height, int border, int format, int type, @Nullable Buffer pixels) {
         if (isTrackedTarget(target) && level == 0) defineLevelZero(GLSMTextures.getBoundTextureForServerState(), target, internalformat, width, height);
     }
 
-    /** Updates on tex image2 d state for TextureInfoCache. */
     public void onTexImage2D(int target, int level, int internalformat, int width, int height, int border, int format, int type, long pixels_buffer_offset) {
         if (isTrackedTarget(target) && level == 0) defineLevelZero(GLSMTextures.getBoundTextureForServerState(), target, internalformat, width, height);
     }
 
-    /** Updates on copy tex image2 d state for TextureInfoCache. */
     public void onCopyTexImage2D(int target, int level, int internalformat, int width, int height) {
         if (isTrackedTarget(target) && level == 0) defineLevelZero(GLSMTextures.getBoundTextureForServerState(), target, internalformat, width, height);
     }
 
-    /** Updates on texture image2 d state for TextureInfoCache. */
     public void onTextureImage2D(int texture, int target, int level, int internalformat, int width, int height) {
         if (isTrackedTarget(target) && level == 0) defineLevelZero(texture, target, internalformat, width, height);
     }
 
-    /** Updates on tex storage2 d state for TextureInfoCache. */
     public void onTexStorage2D(int target, int internalformat, int width, int height) {
         if (isTrackedTarget(target)) defineLevelZero(GLSMTextures.getBoundTextureForServerState(), target, internalformat, width, height);
     }
 
-    /** Updates on tex sub image2 d state for TextureInfoCache. */
+    public void onTexBuffer(int texture, int internalformat, int buffer) {
+        final TextureInfo info = getInfo(texture);
+        info.setTarget(GL31.GL_TEXTURE_BUFFER);
+        info.internalFormat = internalformat;
+        info.resolvedInternalFormat = internalformat;
+        info.bufferDataStore = buffer;
+        info.bumpUploadGeneration();
+    }
+
     public void onTexSubImage2D(int target, int level) {
         if (isTrackedTarget(target) && level == 0) onContentsChanged(GLSMTextures.getBoundTextureForServerState());
     }
@@ -158,7 +156,6 @@ public class TextureInfoCache {
             || target == GL30.GL_TEXTURE_1D_ARRAY;
     }
 
-    /** Updates on delete texture state for TextureInfoCache. */
     public void onDeleteTexture(int id) {
         if (id < 0) return;
         deleteCount++;

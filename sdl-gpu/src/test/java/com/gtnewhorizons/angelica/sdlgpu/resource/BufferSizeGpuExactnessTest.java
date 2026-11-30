@@ -3,7 +3,6 @@ package com.gtnewhorizons.angelica.sdlgpu.resource;
 import com.gtnewhorizons.angelica.sdlgpu.RealDeviceExtension;
 import com.gtnewhorizons.angelica.sdlgpu.SdlTestRig;
 import com.gtnewhorizons.angelica.sdlgpu.device.Device;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -30,12 +29,6 @@ class BufferSizeGpuExactnessTest {
         resourceManager = rig.resourceManager;
     }
 
-    @AfterAll
-    static void tearDown() {
-        if (resourceManager != null) resourceManager.shutdown();
-    }
-
-    /** Verifies created buffer reports requested size. */
     @ParameterizedTest(name = "{0}")
     @CsvSource({"sub-bucket,9001,1000", "bucket boundary,9002,4096"})
     void createdBufferReportsRequestedSize(String name, int glId, long size) {
@@ -45,7 +38,6 @@ class BufferSizeGpuExactnessTest {
         resourceManager.deleteBuffer(glId);
     }
 
-    /** Verifies recycled store reports undefined contents. */
     @Test
     void recycledStore_reportsUndefinedContents() {
         final int usage = FormatMap.mapBufferUsage(GL15.GL_ARRAY_BUFFER);

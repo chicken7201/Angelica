@@ -10,7 +10,9 @@ import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL14;
+import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL30;
+import org.lwjgl.opengl.GL31;
 import org.lwjgl.opengl.GL33;
 
 import java.nio.ByteBuffer;
@@ -35,7 +37,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
         return tex;
     }
 
-    /** Returns the mipmapped texture result for GLSM_DeferredTextureDelete_GLTest. */
     private static int mipmappedTexture() {
         final int tex = GLSMTextures.glGenTextures();
         GLSMTextures.glBindTexture(GL11.GL_TEXTURE_2D, tex);
@@ -46,7 +47,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
         return tex;
     }
 
-    /** Returns the level width result for GLSM_DeferredTextureDelete_GLTest. */
     private static int levelWidth(int tex, int level) {
         final int previous = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, tex);
@@ -55,23 +55,27 @@ public class GLSM_DeferredTextureDelete_GLTest {
         return width;
     }
 
-    /** Returns the cached binding result for GLSM_DeferredTextureDelete_GLTest. */
+    private static int bufferStore(int tex) {
+        final int previous = GL11.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER);
+        GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, tex);
+        final int store = GL11.glGetTexLevelParameteri(GL31.GL_TEXTURE_BUFFER, 0, GL31.GL_TEXTURE_BUFFER_DATA_STORE_BINDING);
+        GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, previous);
+        return store;
+    }
+
     private static int cachedBinding(int unit) {
         return GLSMTextures.getTextures().getTextureUnitBindings(unit).getBinding();
     }
 
-    /** Updates frames pass state for GLSM_DeferredTextureDelete_GLTest. */
     private static void framesPass(int frames) {
         for (int i = 0; i < frames; i++) GLSMTextureLifetime.onFrameEnd();
     }
 
     enum Attachment {
         NONE {
-            /** Returns the attach result for GLSM_DeferredTextureDelete_GLTest. */
             @Override int attach(int tex) { return 0; }
         },
         FRAMEBUFFER {
-            /** Returns the attach result for GLSM_DeferredTextureDelete_GLTest. */
             @Override int attach(int tex) {
                 final int fbo = GLSMFramebuffer.glGenFramebuffers();
                 GLSMFramebuffer.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fbo);
@@ -81,7 +85,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
             }
         },
         NAMED_EXT {
-            /** Returns the attach result for GLSM_DeferredTextureDelete_GLTest. */
             @Override int attach(int tex) {
                 final int fbo = GLSMFramebuffer.glGenFramebuffers();
                 GLSMFramebuffer.glNamedFramebufferTexture2DEXT(fbo, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, tex, 0);
@@ -90,11 +93,9 @@ public class GLSM_DeferredTextureDelete_GLTest {
             }
         };
 
-        /** Returns the attach result for GLSM_DeferredTextureDelete_GLTest. */
         abstract int attach(int tex);
     }
 
-    /** Verifies storage is released only after the delay frames unattached. */
     @ParameterizedTest
     @EnumSource(Attachment.class)
     void storageIsReleasedOnlyAfterTheDelayFramesUnattached(Attachment attachment) {
@@ -128,7 +129,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
 
     enum Rejection { ATTACH, BIND_TEXTURE_UNIT }
 
-    /** Verifies deleted names are rejected. */
     @ParameterizedTest
     @EnumSource(Rejection.class)
     void deletedNamesAreRejected(Rejection rejection) {
@@ -164,7 +164,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
         }
     }
 
-    /** Verifies bind textures binds each texture to its target. */
     @Test
     void bindTexturesBindsEachTextureToItsTarget() {
         final int t2d = mipmappedTexture();
@@ -199,7 +198,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
         assertEquals(GL11.GL_NO_ERROR, GL11.glGetError());
     }
 
-    /** Verifies dsa created3 d texture is bound as3 d. */
     @Test
     void dsaCreated3DTextureIsBoundAs3D() {
         final int tex = RenderSystem.createTexture(GL12.GL_TEXTURE_3D);
@@ -214,7 +212,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
         assertEquals(GL11.GL_NO_ERROR, GL11.glGetError());
     }
 
-    /** Verifies created non2 d texture is not released as2 d. */
     @Test
     void createdNon2DTextureIsNotReleasedAs2D() {
         assumeTrue(GLStateManager.capabilities.OpenGL45, "no glCreateTextures on this context");
@@ -224,7 +221,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
         assertEquals(GL11.GL_NO_ERROR, GL11.glGetError());
     }
 
-    /** Verifies deleting detaches only from bound framebuffers. */
     @Test
     void deletingDetachesOnlyFromBoundFramebuffers() {
         final int tex = mipmappedTexture();
@@ -247,7 +243,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
 
     enum Rescue { PENDING, RELEASED, ATTACHED }
 
-    /** Verifies rescued texture is empty with default parameters. */
     @ParameterizedTest
     @EnumSource(Rescue.class)
     void rescuedTextureIsEmptyWithDefaultParameters(Rescue rescue) {
@@ -293,7 +288,50 @@ public class GLSM_DeferredTextureDelete_GLTest {
         }
     }
 
-    /** Verifies rescuing with a different target leaves the bound texture alone. */
+    @ParameterizedTest
+    @EnumSource(value = Rescue.class, names = {"PENDING", "RELEASED"})
+    void deletedBufferTextureReleasesItsBufferAndIsReusable(Rescue rescue) {
+        final int buffer = GLSMBuffers.glGenBuffers();
+        final int tex = GLSMTextures.glGenTextures();
+        final int other = GLSMTextures.glGenTextures();
+        try {
+            GLSMBuffers.glBindBuffer(GL31.GL_TEXTURE_BUFFER, buffer);
+            GLSMBuffers.glBufferData(GL31.GL_TEXTURE_BUFFER, 64L, GL15.GL_STATIC_DRAW);
+            GLSMTextures.glBindTexture(GL31.GL_TEXTURE_BUFFER, tex);
+            GLSMTextures.glTexBuffer(GL31.GL_TEXTURE_BUFFER, GL11.GL_RGBA8, buffer);
+            GLSMTextures.glBindTexture(GL31.GL_TEXTURE_BUFFER, other);
+            GLSMTextures.glTexBuffer(GL31.GL_TEXTURE_BUFFER, GL30.GL_R32UI, buffer);
+
+            GLSMTextures.glDeleteTextures(tex);
+            framesPass(RELEASE_DELAY_FRAMES - 1);
+            assertEquals(buffer, bufferStore(tex), "the store must outlive the delete by the delay frames");
+            if (rescue == Rescue.RELEASED) {
+                framesPass(1);
+                assertEquals(other, GL11.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER), "the release restores the unit's buffer binding");
+                assertEquals(0, bufferStore(tex), "the released texture no longer holds its buffer");
+                assertEquals(buffer, bufferStore(other), "the release must leave the bound buffer texture alone");
+            }
+
+            GLSMTextures.glBindTexture(GL31.GL_TEXTURE_BUFFER, tex);
+            assertEquals(tex, GL11.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER), "the deleted name binds again");
+            assertEquals(0, bufferStore(tex), "a rescued buffer texture is empty");
+            assertEquals(0, GLSMTextures.glGetTexLevelParameteri(GL31.GL_TEXTURE_BUFFER, 0, GL31.GL_TEXTURE_BUFFER_DATA_STORE_BINDING), "cached store of the rescued texture");
+            assertEquals(GL30.GL_R8, GLSMTextures.glGetTexLevelParameteri(GL31.GL_TEXTURE_BUFFER, 0, GL11.GL_TEXTURE_INTERNAL_FORMAT), "a rescued buffer texture has the default format");
+            GLSMTextures.glTexBuffer(GL31.GL_TEXTURE_BUFFER, GL30.GL_R32UI, buffer);
+            assertEquals(buffer, bufferStore(tex), "the rescued name takes a buffer again");
+            GLSMTextures.glDeleteTextures(tex);
+            assertEquals(0, GL11.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER), "driver binding after deleting the bound buffer texture");
+            assertEquals(0, GLSMQueries.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER), "cached binding after deleting the bound buffer texture");
+            assertEquals(GL11.GL_NO_ERROR, GL11.glGetError());
+        } finally {
+            GLSMTextures.glBindTexture(GL31.GL_TEXTURE_BUFFER, 0);
+            GLSMTextures.glDeleteTextures(tex);
+            GLSMTextures.glDeleteTextures(other);
+            GLSMBuffers.glBindBuffer(GL31.GL_TEXTURE_BUFFER, 0);
+            GLSMBuffers.glDeleteBuffers(buffer);
+        }
+    }
+
     @Test
     void rescuingWithADifferentTargetLeavesTheBoundTextureAlone() {
         final int t3d = GLSMTextures.glGenTextures();
@@ -317,7 +355,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
         }
     }
 
-    /** Verifies deleting a stale name keeps the bound texture. */
     @Test
     void deletingAStaleNameKeepsTheBoundTexture() {
         final int live = mipmappedTexture();
@@ -347,7 +384,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
         assertEquals(GL11.GL_NO_ERROR, GL11.glGetError());
     }
 
-    /** Verifies rescued immutable texture resets parameters and deletes again. */
     @Test
     void rescuedImmutableTextureResetsParametersAndDeletesAgain() {
         final int tex = immutableTexture();
@@ -363,7 +399,6 @@ public class GLSM_DeferredTextureDelete_GLTest {
         assertEquals(GL11.GL_NO_ERROR, GL11.glGetError());
     }
 
-    /** Verifies deleting a2 d texture while a3 d texture is bound. */
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void deletingA2DTextureWhileA3DTextureIsBound(boolean deletedIsHidden2D) {

@@ -518,6 +518,8 @@ public enum Mixins implements IMixins {
             , "celeritas.biome_blending.MixinBlockLiquid"
             , "celeritas.biome_blending.MixinWorld"
             , "celeritas.biome_blending.MixinRenderBlocks"
+            , "celeritas.terrain.MixinRenderBlocks_HiddenFluidTops"
+            , "celeritas.terrain.MixinRenderBlockFluid_HiddenFluidTops"
             , "celeritas.threading.MixinForgeHooksClient"
             , "celeritas.threading.MixinChunkJobTyped"
             , "celeritas.terrain.MixinChunk"
@@ -528,7 +530,6 @@ public enum Mixins implements IMixins {
             , "celeritas.terrain.MixinWorld_AwaitingDescriptor"
             , "celeritas.terrain.MixinRenderRegion"
             , "celeritas.terrain.MixinChunkRenderList"
-            , "celeritas.terrain.MixinChunkMeshBufferBuilder"
             , "celeritas.terrain.MixinVisibleChunkCollector"
             , "celeritas.terrain.MixinRenderListManager"
             , "celeritas.terrain.MixinSectionRenderDataStorage"
@@ -699,6 +700,14 @@ public enum Mixins implements IMixins {
             "angelica.zoom.MixinEntityRenderer_Zoom",
             "angelica.zoom.MixinMinecraft_Zoom",
             "angelica.zoom.MixinMouseFilter"
+        )),
+
+    ANGELICA_MENU_BLUR(new MixinBuilder("Blur the world behind open GUIs")
+        .setPhase(Phase.EARLY)
+        .addExcludedMod(TargetedMod.BLUR)
+        .addClientMixins(
+            "angelica.blur.MixinEntityRenderer_MenuBlur",
+            "angelica.blur.MixinGuiScreen_MenuBlur"
         )),
 
     ANGELICA_FPS_REDUCER(new MixinBuilder("Reduce frame rate and volume while unfocused, minimized, or idle")
