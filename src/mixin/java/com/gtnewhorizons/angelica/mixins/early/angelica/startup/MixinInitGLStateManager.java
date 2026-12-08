@@ -51,6 +51,7 @@ public class MixinInitGLStateManager {
             .postInitCallback(SelectionBoxRenderer::init)
             .buildLabel("Angelica " + Tags.VERSION)
             .build());
+        ClientProxy.options().applyDriverDefaults();
         BackendStartGuard.disarm();
 
         GLSMConfig.extendedAttribsExpected = AngelicaConfig.enableIris;

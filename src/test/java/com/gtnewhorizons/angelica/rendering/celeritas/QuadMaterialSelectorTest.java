@@ -61,7 +61,7 @@ class QuadMaterialSelectorTest {
 
     // Creates a minimal render pass for a fixture material.
     private static TerrainRenderPass pass(String name, boolean fragmentDiscard) {
-        return new TerrainRenderPass(name, null, false, fragmentDiscard, false, false, ChunkMeshFormats.VANILLA_LIKE, QuadPrimitiveType.TRIANGULATED, Map.of());
+        return new TerrainRenderPass(name, null, false, fragmentDiscard, false, false, 0, ChunkMeshFormats.VANILLA_LIKE, QuadPrimitiveType.TRIANGULATED, Map.of());
     }
 
     // Creates a static vanilla sprite with the requested transparency classification.
