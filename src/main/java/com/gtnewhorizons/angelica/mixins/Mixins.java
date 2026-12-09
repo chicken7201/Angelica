@@ -534,6 +534,7 @@ public enum Mixins implements IMixins {
             , "celeritas.terrain.MixinRenderListManager"
             , "celeritas.terrain.MixinSectionRenderDataStorage"
             , "celeritas.terrain.MixinSharedQuadIndexBuffer"
+            , "celeritas.terrain.MixinIndirectMultiDrawBatch"
             , "celeritas.terrain.MixinRenderRegionManager"
             , "celeritas.terrain.MixinShaderLoader"
             , "celeritas.terrain.MixinGlUniformMatrix4f"

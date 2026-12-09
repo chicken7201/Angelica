@@ -19,6 +19,9 @@ import com.gtnewhorizons.angelica.glsm.GLSMTextures;
 import com.gtnewhorizons.angelica.glsm.RenderSystem;
 import com.gtnewhorizons.angelica.rendering.RenderRegionKeys;
 import com.gtnewhorizons.angelica.rendering.celeritas.IndividualDraws;
+import com.gtnewhorizons.angelica.rendering.celeritas.IndirectCommandUpload;
+import com.gtnewhorizons.angelica.glsm.backend.BackendManager;
+import org.embeddedt.embeddium.impl.gl.buffer.GlBufferTarget;
 import org.embeddedt.embeddium.impl.gl.attribute.GlVertexAttribute;
 import org.embeddedt.embeddium.impl.gl.attribute.GlVertexAttributeBinding;
 import org.embeddedt.embeddium.impl.gl.attribute.GlVertexAttributeFormat;
@@ -609,6 +612,39 @@ class IndirectCullDrawParityTest {
     void cpuIndirectBatchMatchesDirectAcrossFrames() {
         assumeTrue(RenderSystem.supportsMultiDrawIndirect(), "multi-draw-indirect unsupported");
         runCpuFactoryParity(IndirectMultiDrawBatch::new, false, "celeritas CPU indirect emitter");
+    }
+
+    /** Checks storage uploads preserve bindings and match direct rendering after mesh changes. */
+    @Test
+    void storageUploadedCpuIndirectMatchesDirectAcrossFrames() {
+        assumeTrue(RenderSystem.supportsSSBO() && RenderSystem.supportsMultiDrawIndirect());
+        final CommandList original = commandList;
+        final int previous = BackendManager.RENDER_BACKEND.getInteger(GL43.GL_SHADER_STORAGE_BUFFER_BINDING);
+        final int storage = GLSMBuffers.glGenBuffers();
+        GLSMBuffers.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, storage);
+        GLSMBuffers.glBufferData(GL43.GL_SHADER_STORAGE_BUFFER, 64L, org.lwjgl.opengl.GL15.GL_STATIC_DRAW);
+        commandList = (CommandList) java.lang.reflect.Proxy.newProxyInstance(CommandList.class.getClassLoader(),
+            new Class<?>[] {CommandList.class}, (proxy, method, args) -> {
+                if (method.getName().equals("uploadData") && args.length == 5
+                    && args[4] == GlBufferTarget.DRAW_INDIRECT_BUFFER) {
+                    IndirectCommandUpload.upload(original, (GlMutableBuffer) args[0], (long) args[1],
+                        (long) args[2], (GlBufferUsage) args[3], (GlBufferTarget) args[4]);
+                    assertEquals(storage, BackendManager.RENDER_BACKEND.getInteger(GL43.GL_SHADER_STORAGE_BUFFER_BINDING));
+                    return null;
+                }
+                try {
+                    return method.invoke(original, args);
+                } catch (java.lang.reflect.InvocationTargetException failure) {
+                    throw failure.getCause();
+                }
+            });
+        try {
+            runCpuFactoryParity(IndirectMultiDrawBatch::new, false, "storage-uploaded CPU indirect emitter");
+        } finally {
+            commandList = original;
+            GLSMBuffers.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, previous);
+            GLSMBuffers.glDeleteBuffers(storage);
+        }
     }
 
     @Test
