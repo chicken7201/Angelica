@@ -127,7 +127,9 @@ Prism의 임시 JVM 인자 `-Dangelica.debug.tooling=true -Dangelica.flyby.pitch
 
 코드 커밋 후 `assemble --no-daemon --console=plain` 성공(1분 54초, `final-assemble.log`). 이 빌드의 실제 Intel 테스트 JAR SHA-256은 `AB1F31149D51926AA87FA0A00D6C92C6AD827ADC9ACBAF4A77AD377E7F1B584C`이다. NVIDIA에서 실행한 앞선 후보 JAR은 `44369F7DD32F22BE804143D98BF1E2DD07089D0D6A3576EFBF5EC24A222908D2`이며 제품 소스는 동일하다. 테스트 JAR과 로그는 `build/verification/intel-rendering/`에 보관했다.
 
-문서 커밋 후 최종 전달용 JAR을 다시 `assemble`한다. 기존 `build/libs` JAR은 필요한 실행 검증본을 보관한 뒤 정리한다. 실행 검증본과 최종 산출물의 클래스 차이 및 SHA-256은 `build/verification/intel-rendering/final-artifact.json`에 별도로 기록한다. Git 버전 문자열이 바뀐 재패키징과 실제 실행한 바이너리를 구분하기 위한 기록이다. 버전 생성 스크립트와 릴리스 workflow를 변경하거나 버전을 수동 지정하지 않는다.
+문서 커밋 `46b92c63` 후 깨끗한 Git 상태에서 최종 전달용 `assemble`도 성공했다(1분 8초, `clean-final-assemble.log`). 기존 `build/libs` JAR은 필요한 실행 검증본을 보관한 뒤 정리했다. 최종 파일은 `build/libs/angelica-2.2.30fork-glyphfix2-master.18+46b92c63af.jar`, SHA-256 `E0FF246CBBB1D6ECB3DED346067A9ABB47C0D7D3E0080C364493858B0D504DAC`이다. 파일명의 기존 fork 태그 기반 접두사는 그대로이며, 코드에는 공식 2.2.51이 merge되어 있다. 버전 생성 스크립트와 릴리스 workflow를 변경하거나 버전을 수동 지정하지 않았다.
+
+실행 검증본과 최종 산출물의 클래스 차이는 `build/verification/intel-rendering/final-artifact.json`에 기록했다. Intel 및 NVIDIA에서 실제 실행한 두 JAR 각각에 대해 5,761개 클래스 전체를 비교했다. 상수 풀의 자동 생성 버전 문자열만 정규화하면 모든 클래스 바이트가 일치하며 추가·삭제 클래스도 없다. 최종 파일 자체의 새 게임 세션을 반복 실행한 것은 아니고, 위 실제 게임 검증본과 제품 코드가 같은 재패키징임을 확인한 것이다. 이 최종 결과 문서 갱신에는 제품 소스 변경이 없다.
 
 ## 테스트 환경 복원
 
