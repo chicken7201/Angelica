@@ -1,3 +1,15 @@
+> [!IMPORTANT]
+> **Development of this fork has been discontinued, and no further updates are planned.**
+> This project was originally created to address Unicode glyph rendering issues in Angelica,
+> including missing, corrupted, and incorrectly displayed characters in GT New Horizons.
+> These issues have since been resolved in newer official Angelica releases, making the
+> custom glyphfix patch unnecessary. The block transparency issue affecting Intel
+> integrated graphics has also been resolved in Angelica 2.2.52.
+> Users are encouraged to switch to the latest official Angelica release.
+> This repository will remain available for reference but will no longer receive updates.
+
+
+
 # Angelica<img src="img/logo-readme.png" align="right">
 
 <sup>**[CurseForge](https://www.curseforge.com/minecraft/mc-mods/angelica) | [Modrinth](https://modrinth.com/mod/angelica)**</sup>
