@@ -84,3 +84,19 @@ jobs:
     if: ${{ github.event_name == 'push' || inputs.release_existing }}
     uses: GTNewHorizons/GTNH-Actions-Workflows/.github/workflows/release-tags.yml@master
     secrets: inherit
+
+  fork-release-notes:
+    needs: release-tags
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check release note generation
+        run: python3 -m unittest discover -s .github/scripts/tests -p 'test_release_notes.py'
+      - name: Add fork commits above Full Changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: python3 .github/scripts/update-release-notes.py
